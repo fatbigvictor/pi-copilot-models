@@ -17,10 +17,14 @@ Pi's Copilot picker is the intersection of two sets:
 `filterModels` keeps only models in both. When GitHub ships a model before pi.dev describes it,
 the account entitles it but Pi has no transport adapter, thinking map, or pricing for it, so it
 stays invisible. Hand-written entries in `~/.pi/agent/models.json` close that gap by cloning
-metadata from the nearest sibling.
+metadata from the nearest sibling. During `sync`, the script queries Copilot's authenticated
+`GET /models` catalogue and replaces sibling-derived context/output limits and reasoning levels
+with the target model's live capabilities.
 
 OpenCode reads `GET {baseUrl}/models` at runtime, so it lists such models immediately. That is the
-whole difference — not a Pi bug and not a stale cache.
+whole difference — not a Pi bug and not a stale cache. Copilot can also advertise a context window
+larger than the closest older sibling; never answer a context-limit question or hand-edit a derived
+entry using only sibling metadata when the live catalogue is available.
 
 ## Resolve the interpreter first
 
@@ -46,7 +50,7 @@ Python 3.12 or newer, stdlib only. The script needs `pi` on `PATH`.
 | Command | Does | Writes |
 |---|---|---|
 | `report` | Entitlement vs `pi --list-models` vs manifest. Lists missing ids, entries shadowing upstream, unmanaged entries, and upstream models the account is not entitled to. | nothing |
-| `sync` | Adopts unmanaged entries into the manifest, then derives entries for `entitled - visible`, cross-checks the adapter, writes `models.json`, re-lists, and live-tests each new model. | `models.json`, manifest |
+| `sync` | Adopts unmanaged entries, derives `entitled - visible`, overlays live `/models` capabilities, reconciles existing managed entries, cross-checks the adapter, writes `models.json`, re-lists, and live-tests each new model. | `models.json`, manifest |
 | `prune` | Deletes a manifest-known entry when pi.dev now describes the id, or the account no longer entitles it. Never touches unmanaged entries. | `models.json`, manifest |
 | `refresh` | `prune`, then `pi update --models`, then `sync`. This is the usual "bring it up to date" command. | all three |
 
@@ -66,8 +70,8 @@ Flags: `--dry-run` (print the plan, write nothing), `--no-smoke` (skip the live 
 
 ## Guardrails
 
-- Never print `access`, `refresh`, or `expires` from `auth.json`. The script reads only
-  `availableModelIds`; keep it that way.
+- Never print `access`, `refresh`, or `expires` from `auth.json`. The script also reads `access`
+  only to authenticate `GET /models`; never log, persist, or include the token in errors.
 - Never delete an entry that is absent from the manifest without explicit confirmation.
 - Ask before a smoke test that would cover more than three models; each one spends a Copilot
   premium request.
@@ -77,9 +81,10 @@ Flags: `--dry-run` (print the plan, write nothing), `--no-smoke` (skip the live 
 
 `~/.pi/agent/copilot-models.manifest.json` records one entry per script-managed model:
 `origin` (`derived` or `pre-existing`), `sibling` (the model whose metadata was cloned),
-`api`, `cost_source`, `added_at`, `pi_version`, and `live_ok`. Read it before answering questions
-about where a model's price or limits came from: inherited pricing is the known weak point, and
-`cost_source` names the donor.
+`api`, `cost_source`, `capabilities_source`, `capabilities_checked_at`, `added_at`, `pi_version`,
+and `live_ok`. Read it before answering questions about where a model's price or limits came
+from: pricing is inherited and `cost_source` names the donor, while live context/output and
+reasoning metadata is identified by `capabilities_source`.
 
 ## Troubleshooting
 
@@ -89,6 +94,7 @@ about where a model's price or limits came from: inherited pricing is the known 
 | Live call returns `401` / `403` | entry missing the Copilot headers | copy the `headers` block from any sibling |
 | `sync` says a model is not listed after write | `models.json` did not parse, or the account is not entitled | run `pi --list-models copilot` and read the startup warning |
 | Model stays missing after `sync` | id is not in `availableModelIds` | the account/plan does not include it; `pi update --models` refreshes entitlement |
+| Context differs from the sibling | new model advertises different live limits | run `sync` and check `capabilities_source` plus `capabilities_checked_at` in the manifest |
 | `report` shows SHADOWING entries | pi.dev now describes the id | run `prune` |
 | `no sibling in the pi.dev catalog shares the family` | genuinely new family | add the entry by hand, then `sync` adopts it as `pre-existing` |
 | `no availableModelIds cached` | entitlement cache missing on this machine | `pi auth login github-copilot`, then `pi update --models` |

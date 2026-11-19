@@ -27,6 +27,8 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -42,6 +44,7 @@ MANIFEST_PATH = AGENT_DIR / "copilot-models.manifest.json"
 SMOKE_PROMPT = "Reply with exactly: OK"
 SMOKE_TIMEOUT_S = 90
 CATALOG_TIMEOUT_S = 60
+LIVE_MODELS_URL = "https://api.githubcopilot.com/models"
 
 # Fields a models.json chat entry accepts. Anything else in the upstream record
 # (provider, baseUrl, type) is dropped, because the built-in provider and the
@@ -128,6 +131,37 @@ def pi_version() -> str:
         return "unknown"
     text = (result.stdout or result.stderr).strip().splitlines()
     return text[0].strip() if text else "unknown"
+
+
+def live_model_catalog() -> dict[str, dict]:
+    """Read authoritative Copilot capabilities without exposing OAuth credentials."""
+    auth = load_json(AUTH_PATH)
+    credential = (auth or {}).get(PROVIDER) or {}
+    token = credential.get("access") if isinstance(credential, dict) else None
+    if not isinstance(token, str) or not token:
+        raise CliError(f"{AUTH_PATH} has no {PROVIDER} access token")
+    request = urllib.request.Request(
+        LIVE_MODELS_URL,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "User-Agent": "GitHubCopilotChat/0.35.0",
+            "Editor-Version": "vscode/1.107.0",
+            "Editor-Plugin-Version": "copilot-chat/0.35.0",
+            "Copilot-Integration-Id": "vscode-chat",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=CATALOG_TIMEOUT_S) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise CliError(f"Copilot /models returned HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise CliError("cannot read Copilot /models capabilities") from exc
+    models = payload.get("data", payload) if isinstance(payload, dict) else payload
+    if not isinstance(models, list):
+        raise CliError("Copilot /models returned an unexpected payload")
+    return {model["id"]: model for model in models if isinstance(model, dict) and "id" in model}
 
 
 def visible_model_ids() -> set[str]:
@@ -288,6 +322,30 @@ def display_name(model_id: str) -> str:
     return " ".join(cased)
 
 
+def overlay_live_capabilities(entry: dict, live: dict) -> bool:
+    """Replace sibling-derived token limits with the target model's live values."""
+    capabilities = live.get("capabilities") or {}
+    limits = capabilities.get("limits") or {}
+    updates: dict = {}
+    context = limits.get("max_context_window_tokens")
+    output = limits.get("max_output_tokens")
+    if isinstance(context, int) and context > 0:
+        updates["contextWindow"] = context
+    if isinstance(output, int) and output > 0:
+        updates["maxTokens"] = output
+
+    reasoning = (capabilities.get("supports") or {}).get("reasoning_effort")
+    if isinstance(reasoning, list):
+        levels = copy.deepcopy(entry.get("thinkingLevelMap") or {})
+        for level in ("low", "medium", "high", "xhigh", "max"):
+            levels[level] = level if level in reasoning else None
+        updates["thinkingLevelMap"] = levels
+
+    changed = any(entry.get(key) != value for key, value in updates.items())
+    entry.update(updates)
+    return changed
+
+
 def derive_entry(target: str, sibling_id: str, sibling: dict, trust_family: bool) -> dict:
     family_api = api_for_family(target)
     sibling_api = sibling.get("api")
@@ -397,6 +455,7 @@ def adopt(manifest: dict, entries: list[dict], pool: dict[str, dict]) -> list[st
             "sibling": sibling,
             "api": entry.get("api"),
             "cost_source": sibling or "hand-written",
+            "capabilities_source": "unverified",
             "added_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "pi_version": pi_version(),
             "live_ok": True,
@@ -418,28 +477,54 @@ def cmd_sync(args) -> int:
     pi_ver = pi_version()
 
     adopted = adopt(manifest, entries, pool)
+    try:
+        live_models = live_model_catalog()
+        print(f"  live capabilities loaded: {len(live_models)} models")
+    except CliError as exc:
+        live_models = {}
+        print(f"  [WARN] {exc}; keeping sibling-derived limits")
+
     planned: list[tuple[str, dict, str]] = []
     for model_id in state["missing"]:
         if model_id in existing_ids:
             continue
         sibling_id = choose_sibling(model_id, list(pool))
         entry = derive_entry(model_id, sibling_id, pool[sibling_id], args.trust_family)
+        if model_id in live_models:
+            overlay_live_capabilities(entry, live_models[model_id])
         planned.append((model_id, entry, sibling_id))
+
+    planned_ids = {model_id for model_id, _, _ in planned}
+    refreshed: list[str] = []
+    for entry in entries:
+        model_id = entry["id"]
+        if model_id not in manifest["generated"] or model_id in planned_ids or model_id not in live_models:
+            continue
+        if overlay_live_capabilities(entry, live_models[model_id]):
+            refreshed.append(model_id)
+
+    checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for model_id in [*adopted, *refreshed, *(model_id for model_id, _, _ in planned)]:
+        if model_id not in live_models or model_id not in manifest["generated"]:
+            continue
+        manifest["generated"][model_id]["capabilities_source"] = LIVE_MODELS_URL
+        manifest["generated"][model_id]["capabilities_checked_at"] = checked_at
 
     print(f"{PROVIDER_LABEL} sync")
     for model_id in adopted:
         print(f"  adopt  {model_id} (origin=pre-existing, sibling={manifest['generated'][model_id]['sibling']})")
     for model_id, entry, sibling_id in planned:
-        print(f"  add    {model_id}  api={entry['api']}  sibling={sibling_id}")
-    if not adopted and not planned:
+        print(
+            f"  add    {model_id}  api={entry['api']}  sibling={sibling_id}  "
+            f"context={entry.get('contextWindow')}"
+        )
+    for model_id in refreshed:
+        print(f"  update {model_id}  capabilities from {LIVE_MODELS_URL}")
+    if not adopted and not planned and not refreshed:
         print("  nothing to do")
 
     if args.dry_run:
         print("  dry run: no files written")
-        return 0
-    if adopted:
-        save_json(MANIFEST_PATH, manifest)
-    if not planned:
         return 0
 
     for model_id, entry, sibling_id in planned:
@@ -449,12 +534,19 @@ def cmd_sync(args) -> int:
             "sibling": sibling_id,
             "api": entry["api"],
             "cost_source": sibling_id,
-            "added_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "capabilities_source": LIVE_MODELS_URL if model_id in live_models else "sibling",
+            "added_at": checked_at,
             "pi_version": pi_ver,
             "live_ok": False,
         }
-    save_json(MODELS_JSON_PATH, with_models_json_entries(document, entries))
-    save_json(MANIFEST_PATH, manifest)
+        if model_id in live_models:
+            manifest["generated"][model_id]["capabilities_checked_at"] = checked_at
+
+    if adopted or planned or refreshed:
+        save_json(MODELS_JSON_PATH, with_models_json_entries(document, entries))
+        save_json(MANIFEST_PATH, manifest)
+    if not planned:
+        return 0
 
     visible = visible_model_ids()
     unseen = [model_id for model_id, _, _ in planned if model_id not in visible]
