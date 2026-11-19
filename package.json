@@ -1,0 +1,10 @@
+{
+  "name": "pi-copilot-models",
+  "version": "0.1.0",
+  "description": "Keep GitHub Copilot models that pi cannot see yet usable: derives entries from the nearest catalog sibling, records provenance, and prunes them once upstream describes them",
+  "keywords": ["pi-package", "github-copilot", "models", "catalog"],
+  "license": "MIT",
+  "pi": {
+    "skills": ["./skills"]
+  }
+}

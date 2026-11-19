@@ -1,0 +1,594 @@
+#!/usr/bin/env python3
+"""Maintain the hand-added GitHub Copilot model entries in models.json.
+
+Pi's Copilot picker shows the intersection of its own model catalog (bundled plus the
+pi.dev overlay cached in models-store.json) and the models the signed-in Copilot account
+is entitled to (availableModelIds in auth.json). When GitHub ships a model that pi.dev
+does not describe yet, the model is entitled but invisible. This script finds that gap,
+clones metadata from the nearest sibling, and records provenance so the entries can be
+pruned later.
+
+Subcommands:
+    report    Diff entitlement against what Pi actually lists.
+    sync      Add derived entries for entitled models Pi cannot show yet.
+    prune     Delete entries this script manages once upstream describes them.
+    refresh   prune, run `pi update --models`, then sync.
+
+Subcommands print a plan first and only touch disk when not in --dry-run mode.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import difflib
+import json
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+PROVIDER = "github-copilot"
+PROVIDER_LABEL = "GitHub Copilot"
+
+AGENT_DIR = Path.home() / ".pi" / "agent"
+AUTH_PATH = AGENT_DIR / "auth.json"
+MODELS_STORE_PATH = AGENT_DIR / "models-store.json"
+MODELS_JSON_PATH = AGENT_DIR / "models.json"
+MANIFEST_PATH = AGENT_DIR / "copilot-models.manifest.json"
+
+SMOKE_PROMPT = "Reply with exactly: OK"
+SMOKE_TIMEOUT_S = 90
+CATALOG_TIMEOUT_S = 60
+
+# Fields a models.json chat entry accepts. Anything else in the upstream record
+# (provider, baseUrl, type) is dropped, because the built-in provider and the
+# credential resolve those at call time.
+CHAT_FIELDS = (
+    "id",
+    "name",
+    "api",
+    "reasoning",
+    "thinkingLevelMap",
+    "input",
+    "inputLimits",
+    "cost",
+    "contextWindow",
+    "maxTokens",
+    "samplingParams",
+    "samplingParamsByThinkingLevel",
+    "promptCache",
+    "headers",
+    "compat",
+)
+
+# Model family to Pi transport adapter. This is the field that fails silently if
+# wrong: a Responses-only model sent to /chat/completions answers 400.
+FAMILY_API = (
+    ("claude", "anthropic-messages"),
+    ("gemini", "openai-completions"),
+    ("gpt-", "openai-responses"),
+    ("grok-", "openai-responses"),
+    ("mai-code", "openai-responses"),
+    ("codex", "openai-responses"),
+    ("kimi", "openai-completions"),
+)
+
+TOKEN_CASE = {"gpt": "GPT", "mai": "MAI", "ai": "AI"}
+
+
+class CliError(Exception):
+    """A failure worth printing without a traceback."""
+
+
+# --------------------------------------------------------------------------- io
+
+
+def load_json(path: Path, default=None):
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise CliError(f"{path} is not valid JSON: {exc}") from exc
+
+
+def save_json(path: Path, payload) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+
+
+# ------------------------------------------------------------------- pi helpers
+
+
+def pi_executable() -> str:
+    found = shutil.which("pi")
+    if not found:
+        raise CliError("pi is not on PATH; cannot read the visible model list.")
+    return found
+
+
+def run_pi(args: list[str], timeout: int = CATALOG_TIMEOUT_S) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [pi_executable(), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def pi_version() -> str:
+    try:
+        result = run_pi(["--version"], timeout=30)
+    except (subprocess.TimeoutExpired, CliError):
+        return "unknown"
+    text = (result.stdout or result.stderr).strip().splitlines()
+    return text[0].strip() if text else "unknown"
+
+
+def visible_model_ids() -> set[str]:
+    """Model ids Pi currently lists for Copilot, straight from the CLI."""
+    result = run_pi(["--list-models", PROVIDER])
+    if result.returncode != 0:
+        raise CliError(f"`pi --list-models {PROVIDER}` failed: {(result.stderr or '').strip()}")
+    ids: set[str] = set()
+    for line in result.stdout.splitlines():
+        columns = re.split(r"\s{2,}", line.strip())
+        if len(columns) >= 2 and columns[0] == PROVIDER:
+            ids.add(columns[1])
+    return ids
+
+
+def smoke_test(model_id: str) -> tuple[bool, str]:
+    """One minimal live call. Catches a wrong `api` adapter, which nothing else does."""
+    try:
+        result = run_pi(
+            [
+                "-p",
+                "--no-tools",
+                "--no-session",
+                "--provider",
+                PROVIDER,
+                "--model",
+                model_id,
+                SMOKE_PROMPT,
+            ],
+            timeout=SMOKE_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"timed out after {SMOKE_TIMEOUT_S}s"
+    output = (result.stdout or "").strip()
+    if result.returncode == 0 and output:
+        return True, output.splitlines()[-1].strip()
+    detail = (result.stderr or output or "no output").strip().splitlines()
+    return False, detail[-1].strip() if detail else "no output"
+
+
+# ----------------------------------------------------------------- state files
+
+
+def account_entitlement() -> list[str]:
+    auth = load_json(AUTH_PATH)
+    if not auth or PROVIDER not in auth:
+        raise CliError(f"{AUTH_PATH} has no {PROVIDER} credential; run `pi auth login {PROVIDER}`.")
+    credential = auth[PROVIDER]
+    ids = credential.get("availableModelIds")
+    if not isinstance(ids, list) or not ids:
+        raise CliError(
+            f"no availableModelIds cached for {PROVIDER}; run `pi update --models` to refresh it."
+        )
+    return [model_id for model_id in ids if isinstance(model_id, str)]
+
+
+def upstream_pool() -> dict[str, dict]:
+    store = load_json(MODELS_STORE_PATH)
+    entry = (store or {}).get(PROVIDER) or {}
+    models = entry.get("models") or []
+    return {model["id"]: model for model in models if isinstance(model, dict) and "id" in model}
+
+
+def models_json_document() -> dict:
+    document = load_json(MODELS_JSON_PATH)
+    return document if isinstance(document, dict) else {}
+
+
+def models_json_entries(document: dict) -> list[dict]:
+    provider = (document.get("providers") or {}).get(PROVIDER) or {}
+    entries = provider.get("models") or []
+    return [entry for entry in entries if isinstance(entry, dict) and "id" in entry]
+
+
+def with_models_json_entries(document: dict, entries: list[dict]) -> dict:
+    updated = copy.deepcopy(document)
+    updated.setdefault("providers", {}).setdefault(PROVIDER, {})["models"] = entries
+    return updated
+
+
+def load_manifest() -> dict:
+    manifest = load_json(MANIFEST_PATH)
+    if not isinstance(manifest, dict):
+        manifest = {}
+    manifest.setdefault("version", 1)
+    manifest.setdefault("provider", PROVIDER)
+    manifest.setdefault("generated", {})
+    return manifest
+
+
+# ------------------------------------------------------- metadata derivation
+
+
+def api_for_family(model_id: str) -> str | None:
+    for prefix, api in FAMILY_API:
+        if model_id.startswith(prefix):
+            return api
+    return None
+
+
+def family_group(model_id: str) -> str:
+    """Tokens before the first numeric token: gpt-6.2-sol -> gpt, mai-code-2 -> mai-code."""
+    head: list[str] = []
+    for token in model_id.split("-"):
+        if re.search(r"\d", token):
+            break
+        head.append(token)
+    return "-".join(head) or model_id.split("-")[0]
+
+
+def variant(model_id: str) -> str:
+    """Alpha tokens after the last numeric token: gpt-6.2-sol -> sol."""
+    tail: list[str] = []
+    for token in reversed(model_id.split("-")):
+        if re.search(r"\d", token):
+            break
+        tail.append(token)
+    return "-".join(reversed(tail))
+
+
+def version_tuple(model_id: str) -> tuple[float, ...]:
+    return tuple(float(token) for token in re.findall(r"\d+(?:\.\d+)?", model_id))
+
+
+def choose_sibling(target: str, pool_ids: list[str]) -> str:
+    group = family_group(target)
+    candidates = [model_id for model_id in pool_ids if model_id != target and family_group(model_id) == group]
+    if not candidates:
+        raise CliError(
+            f"no sibling in the pi.dev catalog shares the {group!r} family with {target}; "
+            "add the entry to models.json by hand."
+        )
+    wanted = variant(target)
+    same_variant = [model_id for model_id in candidates if variant(model_id) == wanted]
+    if same_variant:
+        candidates = same_variant
+    target_norm = re.sub(r"[\d.]+", "", target)
+    target_version = version_tuple(target)
+
+    def rank(model_id: str):
+        ratio = difflib.SequenceMatcher(None, target_norm, re.sub(r"[\d.]+", "", model_id)).ratio()
+        version = version_tuple(model_id)
+        # Prefer the closest earlier release, then the highest version overall.
+        earlier = version <= target_version
+        return (ratio, earlier, version)
+
+    return max(candidates, key=rank)
+
+
+def display_name(model_id: str) -> str:
+    tokens = model_id.split("-")
+    cased = [TOKEN_CASE.get(token) or (token[:1].upper() + token[1:]) for token in tokens]
+    if model_id.startswith("mai-code"):
+        return "-".join(cased)
+    if model_id.startswith("gpt-") and len(cased) > 1:
+        head = f"{cased[0]}-{cased[1]}"
+        return f"{head} {' '.join(cased[2:])}" if len(cased) > 2 else head
+    return " ".join(cased)
+
+
+def derive_entry(target: str, sibling_id: str, sibling: dict, trust_family: bool) -> dict:
+    family_api = api_for_family(target)
+    sibling_api = sibling.get("api")
+    if family_api and sibling_api and family_api != sibling_api:
+        if not trust_family:
+            raise CliError(
+                f"{target} maps to {family_api} by family but sibling {sibling_id} uses {sibling_api}; "
+                "re-run with --trust-family to accept the family rule."
+            )
+        api = family_api
+    else:
+        api = family_api or sibling_api
+    if not api:
+        raise CliError(f"cannot determine a transport adapter for {target}.")
+
+    entry = {field: copy.deepcopy(sibling[field]) for field in CHAT_FIELDS if field in sibling}
+    entry["id"] = target
+    entry["name"] = display_name(target)
+    entry["api"] = api
+    return entry
+
+
+# ------------------------------------------------------------------ reporting
+
+
+def diff_state():
+    entitlement = account_entitlement()
+    visible = visible_model_ids()
+    pool = upstream_pool()
+    manifest = load_manifest()
+    document = models_json_document()
+    entries = models_json_entries(document)
+    managed = manifest["generated"]
+
+    entitled_set = set(entitlement)
+    return {
+        "entitlement": entitlement,
+        "entitled_set": entitled_set,
+        "visible": visible,
+        "pool": pool,
+        "manifest": manifest,
+        "entries": entries,
+        "managed": managed,
+        "missing": [model_id for model_id in entitlement if model_id not in visible],
+        "upstream_only": sorted(set(pool) - entitled_set),
+        "shadowing": sorted(
+            model_id
+            for model_id in managed
+            if model_id in pool and model_id in {entry["id"] for entry in entries}
+        ),
+        "unmanaged": [
+            entry["id"]
+            for entry in entries
+            if entry["id"] not in managed and entry["id"] not in pool
+        ],
+    }
+
+
+def print_report() -> int:
+    state = diff_state()
+    print(f"{PROVIDER_LABEL} model catalog")
+    print(f"  entitlement (auth.json)         : {len(state['entitlement'])}")
+    print(f"  visible in pi --list-models     : {len(state['visible'])}")
+    print(f"  missing (entitled, not visible) : {len(state['missing'])}")
+    print(f"  managed by this script          : {len(state['managed'])}")
+
+    print("\nMISSING:")
+    for model_id in state["missing"]:
+        print(f"  {model_id}")
+    if not state["missing"]:
+        print("  (none)")
+
+    print("\nSHADOWING UPSTREAM (managed entries pi.dev now describes; prune removes them):")
+    for model_id in state["shadowing"]:
+        print(f"  {model_id}")
+    if not state["shadowing"]:
+        print("  (none)")
+
+    print("\nUNMANAGED ENTRIES (in models.json, not upstream, not in the manifest):")
+    for model_id in state["unmanaged"]:
+        print(f"  {model_id}")
+    if not state["unmanaged"]:
+        print("  (none)")
+
+    print("\nUPSTREAM ONLY (pi.dev describes them, the account does not entitle them):")
+    print("  " + (", ".join(state["upstream_only"]) or "(none)"))
+    return 0
+
+
+# --------------------------------------------------------------------- adopt
+
+
+def adopt(manifest: dict, entries: list[dict], pool: dict[str, dict]) -> list[str]:
+    """Record unmanaged entries so a later prune is allowed to touch them."""
+    adopted: list[str] = []
+    pool_ids = list(pool)
+    for entry in entries:
+        model_id = entry["id"]
+        if model_id in manifest["generated"] or model_id in pool:
+            continue
+        try:
+            sibling = choose_sibling(model_id, pool_ids)
+        except CliError:
+            sibling = None
+        manifest["generated"][model_id] = {
+            "origin": "pre-existing",
+            "sibling": sibling,
+            "api": entry.get("api"),
+            "cost_source": sibling or "hand-written",
+            "added_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "pi_version": pi_version(),
+            "live_ok": True,
+        }
+        adopted.append(model_id)
+    return adopted
+
+
+# ---------------------------------------------------------------------- sync
+
+
+def cmd_sync(args) -> int:
+    state = diff_state()
+    manifest = state["manifest"]
+    document = models_json_document()
+    entries = state["entries"]
+    pool = state["pool"]
+    existing_ids = {entry["id"] for entry in entries}
+    pi_ver = pi_version()
+
+    adopted = adopt(manifest, entries, pool)
+    planned: list[tuple[str, dict, str]] = []
+    for model_id in state["missing"]:
+        if model_id in existing_ids:
+            continue
+        sibling_id = choose_sibling(model_id, list(pool))
+        entry = derive_entry(model_id, sibling_id, pool[sibling_id], args.trust_family)
+        planned.append((model_id, entry, sibling_id))
+
+    print(f"{PROVIDER_LABEL} sync")
+    for model_id in adopted:
+        print(f"  adopt  {model_id} (origin=pre-existing, sibling={manifest['generated'][model_id]['sibling']})")
+    for model_id, entry, sibling_id in planned:
+        print(f"  add    {model_id}  api={entry['api']}  sibling={sibling_id}")
+    if not adopted and not planned:
+        print("  nothing to do")
+
+    if args.dry_run:
+        print("  dry run: no files written")
+        return 0
+    if adopted:
+        save_json(MANIFEST_PATH, manifest)
+    if not planned:
+        return 0
+
+    for model_id, entry, sibling_id in planned:
+        entries = [existing for existing in entries if existing["id"] != model_id] + [entry]
+        manifest["generated"][model_id] = {
+            "origin": "derived",
+            "sibling": sibling_id,
+            "api": entry["api"],
+            "cost_source": sibling_id,
+            "added_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "pi_version": pi_ver,
+            "live_ok": False,
+        }
+    save_json(MODELS_JSON_PATH, with_models_json_entries(document, entries))
+    save_json(MANIFEST_PATH, manifest)
+
+    visible = visible_model_ids()
+    unseen = [model_id for model_id, _, _ in planned if model_id not in visible]
+    for model_id, _, _ in planned:
+        print(f"  [{'PASS' if model_id in visible else 'FAIL'}] listed after write: {model_id}")
+    if unseen:
+        print(f"  [ERROR] written but not listed: {', '.join(unseen)}")
+        return 1
+
+    if args.no_smoke:
+        print("  smoke test skipped (--no-smoke)")
+        return 0
+
+    failures = 0
+    for model_id, _, _ in planned:
+        ok, detail = smoke_test(model_id)
+        manifest["generated"][model_id]["live_ok"] = ok
+        print(f"  [{'PASS' if ok else 'FAIL'}] live call {model_id}: {detail}")
+        failures += 0 if ok else 1
+    save_json(MANIFEST_PATH, manifest)
+    if failures:
+        print(f"  [ERROR] {failures} model(s) failed a live call; try the other adapter or --trust-family")
+        return 1
+    return 0
+
+
+# --------------------------------------------------------------------- prune
+
+
+def cmd_prune(args) -> int:
+    state = diff_state()
+    manifest = state["manifest"]
+    document = models_json_document()
+    entries = state["entries"]
+    pool = state["pool"]
+    entitled = state["entitled_set"]
+
+    doomed: list[tuple[str, str]] = []
+    for model_id in sorted(manifest["generated"]):
+        in_models_json = any(entry["id"] == model_id for entry in entries)
+        if not in_models_json:
+            doomed.append((model_id, "entry already gone; dropping manifest record"))
+        elif model_id in pool:
+            doomed.append((model_id, "pi.dev now describes it; the local copy shadows upstream"))
+        elif model_id not in entitled:
+            doomed.append((model_id, "the account no longer entitles it"))
+
+    print(f"{PROVIDER_LABEL} prune")
+    for model_id, reason in doomed:
+        print(f"  remove {model_id}: {reason}")
+    if not doomed:
+        print("  nothing to do")
+        return 0
+
+    if args.dry_run:
+        print("  dry run: no files written")
+        return 0
+
+    doomed_ids = {model_id for model_id, _ in doomed}
+    remaining = [entry for entry in entries if entry["id"] not in doomed_ids]
+    save_json(MODELS_JSON_PATH, with_models_json_entries(document, remaining))
+    for model_id in doomed_ids:
+        manifest["generated"].pop(model_id, None)
+    save_json(MANIFEST_PATH, manifest)
+    print(f"  removed {len(doomed_ids)} entr{'y' if len(doomed_ids) == 1 else 'ies'}")
+    return 0
+
+
+# ------------------------------------------------------------------- refresh
+
+
+def cmd_refresh(args) -> int:
+    status = cmd_prune(args)
+    if status != 0:
+        return status
+    if args.dry_run:
+        print("  dry run: skipping `pi update --models` and sync")
+        return 0
+    print("\nrefreshing catalogs from pi.dev")
+    result = run_pi(["update", "--models"], timeout=180)
+    output = (result.stdout or result.stderr).strip()
+    if result.returncode != 0:
+        print(f"  [ERROR] pi update --models failed: {output}")
+        return 1
+    print(f"  {output or 'ok'}")
+    print()
+    return cmd_sync(args)
+
+
+# ---------------------------------------------------------------------- main
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="copilot-models",
+        description="Maintain the hand-added GitHub Copilot model entries in models.json.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    def add_common(subparser, smoke) -> None:
+        subparser.add_argument("--dry-run", action="store_true", help="print the plan, write nothing")
+        subparser.add_argument(
+            "--trust-family",
+            action="store_true",
+            help="accept the family transport rule when it disagrees with the sibling's api",
+        )
+        if smoke:
+            subparser.add_argument(
+                "--no-smoke", action="store_true", help="skip the one-prompt live call per new model"
+            )
+
+    add_common(subparsers.add_parser("report", help="diff entitlement against the visible list"), False)
+    add_common(subparsers.add_parser("sync", help="add entries for entitled but invisible models"), True)
+    add_common(subparsers.add_parser("prune", help="delete managed entries upstream now describes"), False)
+    add_common(subparsers.add_parser("refresh", help="prune, refresh pi.dev catalogs, then sync"), True)
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    args = build_parser().parse_args(argv)
+    handlers = {
+        "report": lambda _args: print_report(),
+        "sync": cmd_sync,
+        "prune": cmd_prune,
+        "refresh": cmd_refresh,
+    }
+    try:
+        return handlers[args.command](args)
+    except CliError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+    except subprocess.TimeoutExpired as exc:
+        print(f"[ERROR] command timed out: {exc.cmd}", file=sys.stderr)
+        return 2
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
