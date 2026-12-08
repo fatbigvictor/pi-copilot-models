@@ -1,10 +1,10 @@
 {
   "name": "pi-copilot-models",
-  "version": "0.1.0",
-  "description": "Keep GitHub Copilot models that pi cannot see yet usable: derives entries from the nearest catalog sibling, records provenance, and prunes them once upstream describes them",
+  "version": "0.2.0",
+  "description": "Keep GitHub Copilot models that pi cannot see yet usable: a Pi extension syncs entries derived from the nearest catalog sibling, records provenance, and prunes them once upstream describes them",
   "keywords": ["pi-package", "github-copilot", "models", "catalog"],
   "license": "MIT",
   "pi": {
-    "skills": ["./skills"]
+    "extensions": ["./extensions/copilot-autosync.ts"]
   }
 }

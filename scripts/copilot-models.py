@@ -237,8 +237,18 @@ def models_json_entries(document: dict) -> list[dict]:
 
 
 def with_models_json_entries(document: dict, entries: list[dict]) -> dict:
+    """Rewrite the provider's entries, dropping the provider block when none remain.
+
+    Pi rejects a provider block with `"models": []` (it must specify baseUrl, headers,
+    compat, modelOverrides, or models), so an emptied provider is removed entirely and
+    `providers` is left as an empty object.
+    """
     updated = copy.deepcopy(document)
-    updated.setdefault("providers", {}).setdefault(PROVIDER, {})["models"] = entries
+    providers = updated.setdefault("providers", {})
+    if entries:
+        providers.setdefault(PROVIDER, {})["models"] = entries
+    else:
+        providers.pop(PROVIDER, None)
     return updated
 
 
