@@ -110,7 +110,8 @@ Copilot premium request.
 
 A new family that shares no prefix with anything pi.dev describes cannot be derived. Add that entry to
 `models.json` by hand, then run `sync`: it adopts the entry as `origin: pre-existing` and records it in
-the manifest.
+the manifest. Alternatively, to skip an entitled model family you do not want to sync, add its ID or
+glob pattern (e.g. `"kimi-*"`) to `"excluded"` in `~/.pi/agent/copilot-models.manifest.json`.
 
 ## Provenance
 

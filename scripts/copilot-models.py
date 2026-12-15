@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import copy
 import difflib
+import fnmatch
 import json
 import re
 import shutil
@@ -258,8 +259,20 @@ def load_manifest() -> dict:
         manifest = {}
     manifest.setdefault("version", 1)
     manifest.setdefault("provider", PROVIDER)
+    manifest.setdefault("excluded", [])
     manifest.setdefault("generated", {})
     return manifest
+
+
+def excluded_patterns(manifest: dict) -> list[str]:
+    raw = manifest.get("excluded")
+    if not isinstance(raw, list):
+        return []
+    return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+
+
+def is_excluded(model_id: str, patterns: list[str]) -> bool:
+    return any(fnmatch.fnmatchcase(model_id, pattern) for pattern in patterns)
 
 
 # ------------------------------------------------------- metadata derivation
@@ -389,8 +402,14 @@ def diff_state():
     document = models_json_document()
     entries = models_json_entries(document)
     managed = manifest["generated"]
+    excluded_list = excluded_patterns(manifest)
 
     entitled_set = set(entitlement)
+    excluded = [
+        model_id
+        for model_id in entitlement
+        if model_id not in visible and is_excluded(model_id, excluded_list)
+    ]
     return {
         "entitlement": entitlement,
         "entitled_set": entitled_set,
@@ -399,7 +418,12 @@ def diff_state():
         "manifest": manifest,
         "entries": entries,
         "managed": managed,
-        "missing": [model_id for model_id in entitlement if model_id not in visible],
+        "excluded": excluded,
+        "missing": [
+            model_id
+            for model_id in entitlement
+            if model_id not in visible and not is_excluded(model_id, excluded_list)
+        ],
         "upstream_only": sorted(set(pool) - entitled_set),
         "shadowing": sorted(
             model_id
@@ -420,6 +444,7 @@ def print_report() -> int:
     print(f"  entitlement (auth.json)         : {len(state['entitlement'])}")
     print(f"  visible in pi --list-models     : {len(state['visible'])}")
     print(f"  missing (entitled, not visible) : {len(state['missing'])}")
+    print(f"  excluded (manifest)             : {len(state['excluded'])}")
     print(f"  managed by this script          : {len(state['managed'])}")
 
     print("\nMISSING:")
@@ -427,6 +452,11 @@ def print_report() -> int:
         print(f"  {model_id}")
     if not state["missing"]:
         print("  (none)")
+
+    if state["excluded"]:
+        print("\nEXCLUDED (ignored by manifest):")
+        for model_id in state["excluded"]:
+            print(f"  {model_id}")
 
     print("\nSHADOWING UPSTREAM (managed entries pi.dev now describes; prune removes them):")
     for model_id in state["shadowing"]:
@@ -593,12 +623,15 @@ def cmd_prune(args) -> int:
     entries = state["entries"]
     pool = state["pool"]
     entitled = state["entitled_set"]
+    excluded_list = excluded_patterns(manifest)
 
     doomed: list[tuple[str, str]] = []
     for model_id in sorted(manifest["generated"]):
         in_models_json = any(entry["id"] == model_id for entry in entries)
         if not in_models_json:
             doomed.append((model_id, "entry already gone; dropping manifest record"))
+        elif is_excluded(model_id, excluded_list):
+            doomed.append((model_id, "excluded in manifest"))
         elif model_id in pool:
             doomed.append((model_id, "pi.dev now describes it; the local copy shadows upstream"))
         elif model_id not in entitled:
